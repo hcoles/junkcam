@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - 'release-*'
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          v="${GITHUB_REF_NAME#release-}"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Branch '$GITHUB_REF_NAME' is not of the form release-X.Y.Z"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux
+      - name: Build
+        working-directory: linux
+        run: cargo build --release
+      - name: Package
+        run: |
+          v=${{ needs.version.outputs.version }}
+          mkdir dist
+          tar -czf dist/junkcam-$v-linux-x86_64.tar.gz -C linux/target/release junkcam
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build APK
+        working-directory: android
+        run: |
+          IFS=. read -r maj min pat <<< "${{ needs.version.outputs.version }}"
+          chmod +x gradlew
+          ./gradlew assembleDebug \
+            -PappVersionName=${{ needs.version.outputs.version }} \
+            -PappVersionCode=$((maj * 10000 + min * 100 + pat))
+      - name: Package
+        run: |
+          mkdir dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/junkcam-${{ needs.version.outputs.version }}.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*
+
+  release:
+    needs: [version, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ needs.version.outputs.version }}
+          gh release delete "$v" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create "$v" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$v" --generate-notes
